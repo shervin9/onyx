@@ -42,6 +42,7 @@ const SERVER_DB_RS: &str = include_str!("../../server/src/db.rs");
 const SERVER_REPLAY_RS: &str = include_str!("../../server/src/replay.rs");
 const SERVER_PORTS_RS: &str = include_str!("../../server/src/ports.rs");
 const SERVER_GUARD_RS: &str = include_str!("../../server/src/guard.rs");
+const SERVER_SANDBOX_RS: &str = include_str!("../../server/src/sandbox.rs");
 
 const REMOTE_DIR: &str = "~/.local/share/onyx";
 const ONYX_SERVER_BINARY_ENV: &str = "ONYX_SERVER_BINARY";
@@ -752,6 +753,15 @@ enum CliMode {
         raw_target: String,
         identity_file: Option<String>,
     },
+    /// `onyx secret add|ls|rm <target> ...` — secrets kept in server memory.
+    Secret {
+        action: SecretAction,
+        raw_target: String,
+        identity_file: Option<String>,
+        no_bootstrap: bool,
+        /// `NAME[=host,..]` for add, `NAME` for rm.
+        names: Vec<String>,
+    },
     /// `onyx audit <target>` — durable job history from the server's store.
     Audit {
         raw_target: String,
@@ -802,6 +812,14 @@ fn parse_duration_secs(s: &str) -> Option<u64> {
 
 /// Pure parser used by both the real CLI entry point and unit tests.
 /// `args` is the argv **without** the program name (argv[1..]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+enum SecretAction {
+    Add,
+    List,
+    Remove,
+}
+
 fn parse_args_from(args: Vec<String>) -> Result<ParseOutcome, String> {
     let mut it = args.into_iter().peekable();
 
@@ -862,6 +880,57 @@ fn parse_args_from(args: Vec<String>) -> Result<ParseOutcome, String> {
         return Ok(ParseOutcome::Run(CliMode::Doctor {
             raw_target,
             identity_file: identity,
+        }));
+    }
+
+    // ── secret ──────────────────────────────────────────────────────────
+    //
+    // `onyx secret add <target> NAME[=host,..]...` | `ls <target>` | `rm <target> NAME...`
+    if matches!(it.peek(), Some(cmd) if cmd == "secret" || cmd == "secrets") {
+        it.next();
+        let action = match it.next().as_deref() {
+            Some("add" | "set") => SecretAction::Add,
+            Some("ls" | "list") => SecretAction::List,
+            Some("rm" | "remove") => SecretAction::Remove,
+            Some(other) => return Err(format!("secret: unknown action '{other}' (add, ls, rm)")),
+            None => return Err("secret: missing action (add, ls, rm)".to_string()),
+        };
+        let raw_target = it
+            .next()
+            .ok_or_else(|| "secret: missing <target>".to_string())?;
+        let mut identity: Option<String> = None;
+        let mut no_bootstrap = false;
+        let mut names = Vec::new();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--no-bootstrap" => no_bootstrap = true,
+                "-i" => {
+                    identity = Some(
+                        it.next()
+                            .ok_or_else(|| "-i requires an argument".to_string())?,
+                    );
+                }
+                other if other.starts_with('-') => {
+                    return Err(format!("secret: unexpected argument: {other} (try --help)"));
+                }
+                _ => names.push(a),
+            }
+        }
+        match action {
+            SecretAction::List if !names.is_empty() => {
+                return Err("secret ls: takes no names".to_string());
+            }
+            SecretAction::Add | SecretAction::Remove if names.is_empty() => {
+                return Err("secret: missing NAME (e.g. `onyx secret add host ANTHROPIC_API_KEY`)".to_string());
+            }
+            _ => {}
+        }
+        return Ok(ParseOutcome::Run(CliMode::Secret {
+            action,
+            raw_target,
+            identity_file: identity,
+            no_bootstrap,
+            names,
         }));
     }
 
@@ -973,6 +1042,10 @@ fn parse_args_from(args: Vec<String>) -> Result<ParseOutcome, String> {
                             .ok_or_else(|| format!("--allow-port: invalid port '{raw}'"))?,
                     );
                 }
+                "--allow-path" => guard.allow_paths.push(
+                    it.next()
+                        .ok_or_else(|| "--allow-path requires a directory".to_string())?,
+                ),
                 "-i" => {
                     identity = Some(
                         it.next()
@@ -1312,7 +1385,10 @@ USAGE
   onyx audit  <target> [--limit N] [--json]       job history (survives restart)
   onyx agent run <target> [--agent <kind>] [--model <m>] [--yolo] [--detach]
                  [--secret NAME[=host,..]] [--allow <host>] [--allow-port <n>]
-                 [--guard] [--cwd <dir>] [--timeout <dur>] [--json] -- <prompt...>
+                 [--allow-path <dir>] [--guard] [--cwd <dir>] [--timeout <dur>]
+                 [--json] -- <prompt...>
+  onyx secret add <target> NAME[=host,..]...      store secrets for Agent Guard
+  onyx secret ls  <target> | rm <target> NAME...
   onyx proxy  <host> <port>                       transport for SSH ProxyCommand
   onyx doctor <target>                            diagnose connectivity
   onyx --help | --version
@@ -1350,10 +1426,16 @@ AGENT GUARD
   headers only, for that secret's hosts (known names such as
   ANTHROPIC_API_KEY or GITHUB_TOKEN have defaults; otherwise NAME=host,...).
   The real value is never written to the server's disk.
-  With any of --secret, --allow, --allow-port or --guard, the agent can only
-  reach its model API plus the hosts you allow; other connections are
-  blocked and shown in the job output. On Linux 6.7+ this is enforced by
-  Landlock, so the agent cannot bypass it (no root needed).
+  With any of --secret, --allow, --allow-port, --allow-path or --guard, the
+  agent can only reach its model API plus the hosts you allow; other
+  connections are blocked and shown in the job output. It cannot read
+  ~/.ssh, ~/.aws, gh/gcloud config or other credentials, and can write only
+  in --cwd, temp dirs, build caches and its own state (--allow-path adds a
+  directory). Landlock enforces this, without root (files: Linux 5.13+,
+  network: 6.7+).
+  Guard any agent you start on the server yourself (plain ssh, T3, an IDE):
+  store secrets once with `onyx secret add <target> NAME` (kept in server
+  memory only), then on the server run `onyx-guard claude`.
 
 OPTIONS
   -i <file>                 SSH identity file for bootstrap
@@ -1486,6 +1568,32 @@ mod parse_args_tests {
             other => panic!("expected AgentRun, got {other:?}"),
         }
         assert!(parse_args_from(s(&["agent", "run", "h", "--allow-port", "0", "--", "x"])).is_err());
+        match parse_args_from(s(&["agent", "run", "h", "--allow-path", "/srv/data", "--", "x"])).unwrap() {
+            ParseOutcome::Run(CliMode::AgentRun { guard, .. }) => {
+                assert_eq!(guard.allow_paths, vec!["/srv/data"]);
+                assert!(guard.is_on());
+            }
+            other => panic!("expected AgentRun, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn secret_command_parses_actions() {
+        match parse_args_from(s(&["secret", "add", "dev", "GITHUB_TOKEN", "K=a.example.com"])).unwrap() {
+            ParseOutcome::Run(CliMode::Secret { action, raw_target, names, .. }) => {
+                assert_eq!(action, SecretAction::Add);
+                assert_eq!(raw_target, "dev");
+                assert_eq!(names, vec!["GITHUB_TOKEN", "K=a.example.com"]);
+            }
+            other => panic!("expected Secret, got {other:?}"),
+        }
+        assert!(matches!(
+            parse_args_from(s(&["secret", "ls", "dev"])).unwrap(),
+            ParseOutcome::Run(CliMode::Secret { action: SecretAction::List, .. })
+        ));
+        assert!(parse_args_from(s(&["secret", "ls", "dev", "X"])).is_err());
+        assert!(parse_args_from(s(&["secret", "rm", "dev"])).is_err());
+        assert!(parse_args_from(s(&["secret", "nope", "dev"])).is_err());
     }
 
     #[test]
@@ -3404,6 +3512,7 @@ fn source_hash() -> u64 {
         .chain(SERVER_REPLAY_RS.bytes())
         .chain(SERVER_PORTS_RS.bytes())
         .chain(SERVER_GUARD_RS.bytes())
+        .chain(SERVER_SANDBOX_RS.bytes())
         .chain(SHARED_LIB_RS.bytes())
         .chain(SERVER_CARGO_TOML.bytes())
         .chain(SHARED_CARGO_TOML.bytes())
@@ -3905,6 +4014,7 @@ fn upload_and_build(
         ("replay.rs", SERVER_REPLAY_RS),
         ("ports.rs", SERVER_PORTS_RS),
         ("guard.rs", SERVER_GUARD_RS),
+        ("sandbox.rs", SERVER_SANDBOX_RS),
     ] {
         ssh_upload(
             target,
@@ -5620,6 +5730,98 @@ async fn run_logs_mode(
     Ok(())
 }
 
+/// `onyx secret add|ls|rm`: manage secrets kept in onyx-server's memory,
+/// used by `onyx-guard` and guarded agent jobs on that server.
+async fn run_secret_mode(
+    action: SecretAction,
+    raw_target: String,
+    identity_file: Option<String>,
+    no_bootstrap: bool,
+    names: Vec<String>,
+) -> Result<()> {
+    // Read values first, so a typo fails before any network work.
+    let secrets: Vec<shared::GuardSecret> = if action == SecretAction::Add {
+        names
+            .iter()
+            .map(|raw| agent::parse_secret(raw, |n| std::env::var(n).ok()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| anyhow::anyhow!("secret add {e}"))?
+    } else {
+        Vec::new()
+    };
+    let PreparedExecTarget {
+        endpoint,
+        server_addr,
+        host_port,
+        capture,
+        auth_token,
+        ..
+    } = prepare_exec_target(raw_target.clone(), identity_file, no_bootstrap).await?;
+    let conn = connect_authenticated(
+        server_addr,
+        &endpoint,
+        &host_port,
+        &capture,
+        INTERACTIVE_HANDSHAKE_TIMEOUT,
+    )
+    .await?;
+    let requests: Vec<Message> = match action {
+        SecretAction::Add => secrets
+            .into_iter()
+            .map(|secret| Message::SecretSet {
+                auth_token: auth_token.clone(),
+                secret,
+            })
+            .collect(),
+        SecretAction::Remove => names
+            .iter()
+            .map(|name| Message::SecretRemove {
+                auth_token: auth_token.clone(),
+                name: name.clone(),
+            })
+            .collect(),
+        SecretAction::List => vec![Message::SecretsList {
+            auth_token: auth_token.clone(),
+        }],
+    };
+    let mut failed = false;
+    for req in requests {
+        let label = match &req {
+            Message::SecretSet { secret, .. } => format!("stored {} → {}", secret.name, secret.hosts.join(", ")),
+            Message::SecretRemove { name, .. } => format!("removed {name}"),
+            _ => String::new(),
+        };
+        let (mut send, mut recv) = conn.open_bi().await.context("open_bi")?;
+        send_msg(&mut send, &req).await?;
+        match recv_msg(&mut recv).await? {
+            Message::Close { reason } if reason == "ok" => println!("{label}"),
+            Message::Close { reason } => {
+                eprintln!("onyx: {reason}");
+                failed = true;
+            }
+            Message::SecretsListResponse { secrets } if secrets.is_empty() => {
+                println!("no secrets stored on {raw_target}");
+            }
+            Message::SecretsListResponse { secrets } => {
+                for s in secrets {
+                    println!("{}  → {}", s.name, s.hosts.join(", "));
+                }
+            }
+            other => anyhow::bail!("unexpected secret response: {other:?}"),
+        }
+    }
+    conn.close(0u32.into(), b"bye");
+    endpoint.wait_idle().await;
+    if failed {
+        anyhow::bail!("some secrets were not changed");
+    }
+    if action == SecretAction::Add {
+        println!("Kept in onyx-server memory only (an onyx-server restart forgets them).");
+        println!("On {raw_target}, run your agent as `onyx-guard claude` (any shell: ssh, T3, IDE).");
+    }
+    Ok(())
+}
+
 async fn run_kill_mode(
     raw_target: String,
     identity_file: Option<String>,
@@ -6807,6 +7009,13 @@ async fn main() -> Result<()> {
             no_bootstrap,
             json,
         } => return run_jobs_mode(raw_target, identity_file, no_bootstrap, json).await,
+        CliMode::Secret {
+            action,
+            raw_target,
+            identity_file,
+            no_bootstrap,
+            names,
+        } => return run_secret_mode(action, raw_target, identity_file, no_bootstrap, names).await,
         CliMode::Attach {
             raw_target,
             identity_file,

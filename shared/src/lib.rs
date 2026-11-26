@@ -28,6 +28,11 @@ pub struct GuardSpec {
     /// TCP ports the job may connect to directly, bypassing the proxy
     /// (for example a local database or dev server).
     pub allow_ports: Vec<u16>,
+    /// Extra directories the job may write to (besides its working
+    /// directory and caches). Everything else in $HOME is read-only, and
+    /// credential files are hidden.
+    #[serde(default)]
+    pub allow_paths: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,7 +61,68 @@ impl std::fmt::Debug for GuardSpec {
             .field("secrets", &self.secrets)
             .field("allow_hosts", &self.allow_hosts)
             .field("allow_ports", &self.allow_ports)
+            .field("allow_paths", &self.allow_paths)
             .finish()
+    }
+}
+
+/// Hosts a coding agent needs to work at all (model API, sign-in refresh),
+/// by command name. Unknown commands get none.
+pub fn agent_hosts(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "claude" => &[
+            "api.anthropic.com",
+            "*.anthropic.com",
+            "claude.ai",
+            "*.claude.ai",
+            "*.claude.com",
+        ],
+        "codex" => &["api.openai.com", "chatgpt.com", "auth.openai.com"],
+        "gemini" => &[
+            "generativelanguage.googleapis.com",
+            "oauth2.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+        ],
+        _ => &[],
+    }
+}
+
+/// A secret stored in onyx-server's memory, as listed (never with its value).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretInfo {
+    pub name: String,
+    pub hosts: Vec<String>,
+}
+
+/// `onyx-guard` → server (local socket): start a guard for a command the
+/// user runs directly on the server. Uses the secrets stored with
+/// `onyx secret add`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuardSessionSpec {
+    /// Command name (e.g. `claude`), for its default hosts.
+    pub agent: String,
+    pub allow_hosts: Vec<String>,
+    pub allow_ports: Vec<u16>,
+}
+
+/// Server → `onyx-guard`: what the wrapper sets up before it execs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuardSession {
+    pub env: Vec<(String, String)>,
+    pub banner: String,
+    /// TCP ports the command may connect to (the proxy plus allowed ports).
+    pub ports: Vec<u16>,
+    pub secret_names: Vec<String>,
+    /// Holds the guard's CA files; must stay readable.
+    pub guard_dir: String,
+}
+
+impl std::fmt::Debug for GuardSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardSession")
+            .field("ports", &self.ports)
+            .field("secret_names", &self.secret_names)
+            .finish_non_exhaustive()
     }
 }
 
@@ -326,6 +392,26 @@ pub enum Message {
         session_id: String,
         url: String,
     },
+    /// Client → Server: store a secret in server memory (`onyx secret add`).
+    /// Replaced if the name exists. Answered with `Close { reason: "ok" }`.
+    SecretSet {
+        auth_token: String,
+        secret: GuardSecret,
+    },
+    /// Client → Server: forget a stored secret. Answered with `Close`.
+    SecretRemove { auth_token: String, name: String },
+    /// Client → Server: list stored secrets (names and hosts only).
+    SecretsList { auth_token: String },
+    /// Server → Client: response to SecretsList.
+    SecretsListResponse { secrets: Vec<SecretInfo> },
+    /// `onyx-guard` → server (local socket only): start a guard. The server
+    /// keeps it running until this stream closes.
+    GuardSessionRequest {
+        auth_token: String,
+        spec: GuardSessionSpec,
+    },
+    /// Server → `onyx-guard`: the guard is running.
+    GuardSessionReady { session: GuardSession },
 }
 
 /// Serialize a message to bytes (length-prefix framing is caller's job).
@@ -537,8 +623,15 @@ mod tests {
             }],
             allow_hosts: vec!["*.npmjs.org".into()],
             allow_ports: vec![5432],
+            allow_paths: vec!["/srv/data".into()],
         };
         assert!(!format!("{spec:?}").contains("supersecret"));
+        let set = Message::SecretSet {
+            auth_token: String::new(),
+            secret: spec.secrets[0].clone(),
+        };
+        assert!(!format!("{set:?}").contains("supersecret"));
+        assert!(matches!(round_trip(set), Message::SecretSet { secret, .. } if secret == spec.secrets[0]));
         let msg = Message::ExecStart {
             auth_token: String::new(),
             command: vec!["claude".into()],

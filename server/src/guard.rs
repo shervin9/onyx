@@ -11,16 +11,18 @@
 //!   echoed header never reveals the real value;
 //! * everything else is refused with a 403 and reported in the job's output.
 //!
-//! On Linux 6.7+ the job is also confined with Landlock so it can only open
-//! TCP connections to the proxy (plus ports the user allowed). That makes
-//! the proxy impossible to bypass, without root. Real values live only in
+//! The job is also confined with Landlock (see `sandbox.rs`): on Linux 6.7+
+//! it can only open TCP connections to the proxy (plus ports the user
+//! allowed), so the proxy cannot be bypassed, and credential files in $HOME
+//! are hidden. No root needed. Real values live only in
 //! this process's memory, never on disk, and the process is marked
 //! non-dumpable so other same-user processes cannot read its memory.
 
 use anyhow::{bail, Context, Result};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
-use shared::GuardSpec;
+use crate::sandbox;
+use shared::{GuardSecret, GuardSpec, SecretInfo};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -181,8 +183,11 @@ pub struct Guard {
     pub env: Vec<(String, String)>,
     /// One-line description of what is enforced, for the job's output.
     pub banner: String,
-    landlock: Option<LandlockRuleset>,
-    dir: PathBuf,
+    /// TCP ports the job may connect to: the proxy, then allowed ports.
+    pub ports: Vec<u16>,
+    pub secret_names: Vec<String>,
+    ruleset: Option<sandbox::Ruleset>,
+    pub dir: PathBuf,
     listener_task: tokio::task::JoinHandle<()>,
 }
 
@@ -275,9 +280,9 @@ impl Guard {
         }
         env.push(("ONYX_GUARD".into(), "1".into()));
 
-        let mut direct_ports: Vec<u16> = vec![port];
-        direct_ports.extend(spec.allow_ports.iter().copied());
-        let landlock = LandlockRuleset::connect_only(&direct_ports);
+        let mut ports: Vec<u16> = vec![port];
+        ports.extend(spec.allow_ports.iter().copied());
+        let secret_names: Vec<String> = policy.secrets.iter().map(|s| s.name.clone()).collect();
 
         let names: Vec<String> = policy
             .secrets
@@ -291,10 +296,6 @@ impl Guard {
         if !policy.allow.is_empty() {
             banner.push_str(&format!(" · also allowed: {}", policy.allow.join(", ")));
         }
-        banner.push_str(match &landlock {
-            Some(_) => " · egress locked by Landlock",
-            None => " · egress via proxy only (Landlock network rules need Linux 6.7+)",
-        });
 
         let state = Arc::new(ProxyState {
             policy,
@@ -317,22 +318,105 @@ impl Guard {
         Ok(Guard {
             env,
             banner,
-            landlock,
+            ports,
+            secret_names,
+            ruleset: None,
             dir: job_dir.to_path_buf(),
             listener_task,
         })
     }
 
-    /// Prepare the child so it confines itself right before exec.
-    pub fn confine(&self, cmd: &mut tokio::process::Command) {
-        if let Some(rs) = &self.landlock {
+    /// What a command run under this guard may touch. `agent` is the
+    /// command's name; `cwd` becomes writable if it is a project directory.
+    pub fn plan(&self, agent: &str, cwd: &Path, extra_write: &[String]) -> sandbox::Plan {
+        sandbox_plan(&self.ports, &self.secret_names, &self.dir, agent, cwd, extra_write)
+    }
+
+    /// Prepare the child so it confines itself (network and files) right
+    /// before exec, and finish the banner with what is enforced.
+    pub fn confine(&mut self, cmd: &mut tokio::process::Command, agent: &str, cwd: &Path, extra_write: &[String]) {
+        let plan = self.plan(agent, cwd, extra_write);
+        let rs = sandbox::build(&plan);
+        self.banner.push_str(&sandbox::Ruleset::describe(rs.as_ref(), &plan));
+        if let Some(rs) = &rs {
             let fd = rs.fd;
             // SAFETY: only async-signal-safe syscalls run in the child.
             unsafe {
-                cmd.pre_exec(move || landlock_apply(fd));
+                cmd.pre_exec(move || sandbox::apply(fd));
             }
         }
+        self.ruleset = rs;
     }
+}
+
+/// The sandbox plan for a guarded command (also used by `onyx-guard`,
+/// which confines itself without holding a [`Guard`]).
+pub fn sandbox_plan(
+    ports: &[u16],
+    secret_names: &[String],
+    guard_dir: &Path,
+    agent: &str,
+    cwd: &Path,
+    extra_write: &[String],
+) -> sandbox::Plan {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into()));
+    let data_dir = home.join(".local/share/onyx");
+    sandbox::Plan {
+        ports: ports.to_vec(),
+        project: sandbox::Plan::project_for(cwd, &home),
+        extra_write: extra_write.iter().map(PathBuf::from).collect(),
+        agent: agent.to_string(),
+        secret_names: secret_names.to_vec(),
+        data_exceptions: vec![guard_dir.to_path_buf(), data_dir.join("bin")],
+        data_dir,
+        home,
+    }
+}
+
+// ── Secret vault ────────────────────────────────────────────────────────
+//
+// `onyx secret add` stores secrets here, in this process's memory only (never
+// on disk), for `onyx-guard` and guarded agent jobs. A restart forgets them.
+
+static VAULT: Mutex<std::collections::BTreeMap<String, GuardSecret>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+pub fn vault_set(secret: GuardSecret) -> Result<()> {
+    if !valid_env_name(&secret.name) {
+        bail!("invalid secret name '{}'", secret.name);
+    }
+    if secret.hosts.is_empty() {
+        bail!("secret '{}' has no allowed hosts", secret.name);
+    }
+    make_placeholder(&secret.value).with_context(|| format!("secret '{}'", secret.name))?;
+    VAULT.lock().unwrap().insert(secret.name.clone(), secret);
+    Ok(())
+}
+
+pub fn vault_remove(name: &str) -> bool {
+    VAULT.lock().unwrap().remove(name).is_some()
+}
+
+pub fn vault_list() -> Vec<SecretInfo> {
+    VAULT
+        .lock()
+        .unwrap()
+        .values()
+        .map(|s| SecretInfo {
+            name: s.name.clone(),
+            hosts: s.hosts.clone(),
+        })
+        .collect()
+}
+
+/// Add stored secrets the spec does not already name.
+pub fn with_vault(mut spec: GuardSpec) -> GuardSpec {
+    for s in VAULT.lock().unwrap().values() {
+        if !spec.secrets.iter().any(|x| x.name == s.name) {
+            spec.secrets.push(s.clone());
+        }
+    }
+    spec
 }
 
 fn valid_env_name(name: &str) -> bool {
@@ -694,111 +778,6 @@ fn upstream_config(roots: rustls::RootCertStore) -> Result<rustls::ClientConfig>
     .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(cfg)
-}
-
-// ── Landlock (Linux 6.7+, ABI 4: TCP connect rules) ─────────────────────
-
-struct LandlockRuleset {
-    fd: i32,
-}
-
-impl Drop for LandlockRuleset {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod ll {
-    pub const SYS_CREATE_RULESET: libc::c_long = 444;
-    pub const SYS_ADD_RULE: libc::c_long = 445;
-    pub const SYS_RESTRICT_SELF: libc::c_long = 446;
-    pub const CREATE_RULESET_VERSION: u32 = 1;
-    pub const RULE_NET_PORT: u32 = 2;
-    pub const ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
-
-    #[repr(C)]
-    pub struct RulesetAttr {
-        pub handled_access_fs: u64,
-        pub handled_access_net: u64,
-    }
-
-    #[repr(C, packed)]
-    pub struct NetPortAttr {
-        pub allowed_access: u64,
-        pub port: u64,
-    }
-}
-
-impl LandlockRuleset {
-    /// A ruleset that allows TCP connect only to `ports`. None when the
-    /// kernel does not support Landlock network rules.
-    #[cfg(target_os = "linux")]
-    fn connect_only(ports: &[u16]) -> Option<Self> {
-        use ll::*;
-        unsafe {
-            let abi = libc::syscall(
-                SYS_CREATE_RULESET,
-                std::ptr::null::<RulesetAttr>(),
-                0usize,
-                CREATE_RULESET_VERSION,
-            );
-            if abi < 4 {
-                return None;
-            }
-            let attr = RulesetAttr {
-                handled_access_fs: 0,
-                handled_access_net: ACCESS_NET_CONNECT_TCP,
-            };
-            let fd = libc::syscall(
-                SYS_CREATE_RULESET,
-                &attr as *const RulesetAttr,
-                std::mem::size_of::<RulesetAttr>(),
-                0u32,
-            );
-            if fd < 0 {
-                return None;
-            }
-            let rs = LandlockRuleset { fd: fd as i32 };
-            for &port in ports {
-                let rule = NetPortAttr {
-                    allowed_access: ACCESS_NET_CONNECT_TCP,
-                    port: port as u64,
-                };
-                if libc::syscall(SYS_ADD_RULE, rs.fd, RULE_NET_PORT, &rule as *const NetPortAttr, 0u32) != 0 {
-                    return None;
-                }
-            }
-            Some(rs)
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn connect_only(_ports: &[u16]) -> Option<Self> {
-        None
-    }
-}
-
-/// Runs in the forked child before exec: async-signal-safe syscalls only.
-#[cfg(target_os = "linux")]
-fn landlock_apply(fd: i32) -> std::io::Result<()> {
-    unsafe {
-        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if libc::syscall(ll::SYS_RESTRICT_SELF, fd, 0u32) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        libc::close(fd);
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn landlock_apply(_fd: i32) -> std::io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]

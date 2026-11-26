@@ -113,11 +113,16 @@ pub struct GuardArgs {
     pub secrets: Vec<String>,
     pub allow: Vec<String>,
     pub allow_ports: Vec<u16>,
+    pub allow_paths: Vec<String>,
 }
 
 impl GuardArgs {
     pub fn is_on(&self) -> bool {
-        self.enabled || !self.secrets.is_empty() || !self.allow.is_empty() || !self.allow_ports.is_empty()
+        self.enabled
+            || !self.secrets.is_empty()
+            || !self.allow.is_empty()
+            || !self.allow_ports.is_empty()
+            || !self.allow_paths.is_empty()
     }
 }
 
@@ -139,16 +144,43 @@ pub fn default_secret_hosts(name: &str) -> Option<&'static [&'static str]> {
 
 /// Hosts each agent needs to work at all (model API, sign-in refresh).
 pub fn agent_hosts(kind: AgentKind) -> &'static [&'static str] {
-    match kind {
-        AgentKind::Claude => &["api.anthropic.com", "*.anthropic.com", "claude.ai", "*.claude.ai", "*.claude.com"],
-        AgentKind::Codex => &["api.openai.com", "chatgpt.com", "auth.openai.com"],
-        AgentKind::Gemini => &[
-            "generativelanguage.googleapis.com",
-            "oauth2.googleapis.com",
-            "cloudcode-pa.googleapis.com",
-        ],
-        AgentKind::Aider => &[],
+    shared::agent_hosts(kind.as_str())
+}
+
+/// Parse `NAME` or `NAME=host,...` and read NAME's value with `lookup`
+/// (the local environment). Errors start with the secret's name.
+pub fn parse_secret(
+    raw: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<shared::GuardSecret, String> {
+    let (name, hosts) = match raw.split_once('=') {
+        Some((n, h)) => (
+            n.trim().to_string(),
+            h.split(',')
+                .map(|x| x.trim().to_ascii_lowercase())
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>(),
+        ),
+        None => {
+            let n = raw.trim().to_string();
+            let hosts = default_secret_hosts(&n)
+                .ok_or_else(|| format!("{n}: say where it may be sent, e.g. {n}=api.example.com"))?
+                .iter()
+                .map(|h| h.to_string())
+                .collect();
+            (n, hosts)
+        }
+    };
+    if hosts.is_empty() {
+        return Err(format!("{name}: no hosts given"));
     }
+    let value = lookup(&name)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("{name}: {name} is not set in your local environment"))?;
+    if value.len() < 8 {
+        return Err(format!("{name}: value is too short to protect (min 8 characters)"));
+    }
+    Ok(shared::GuardSecret { name, value, hosts })
 }
 
 /// Turn the flags into a policy. `lookup` reads the local environment.
@@ -162,39 +194,18 @@ pub fn build_guard(
     }
     let mut spec = shared::GuardSpec::default();
     for raw in &args.secrets {
-        let (name, hosts) = match raw.split_once('=') {
-            Some((n, h)) => (
-                n.trim().to_string(),
-                h.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()).collect::<Vec<_>>(),
-            ),
-            None => {
-                let n = raw.trim().to_string();
-                let hosts = default_secret_hosts(&n)
-                    .ok_or_else(|| {
-                        format!("--secret {n}: say where it may be sent, e.g. --secret {n}=api.example.com")
-                    })?
-                    .iter()
-                    .map(|h| h.to_string())
-                    .collect();
-                (n, hosts)
-            }
-        };
-        if hosts.is_empty() {
-            return Err(format!("--secret {name}: no hosts given"));
+        let secret = parse_secret(raw, &lookup).map_err(|e| format!("--secret {e}"))?;
+        if spec.secrets.iter().any(|x| x.name == secret.name) {
+            return Err(format!("--secret {}: given twice", secret.name));
         }
-        let value = lookup(&name)
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| format!("--secret {name}: {name} is not set in your local environment"))?;
-        if value.len() < 8 {
-            return Err(format!("--secret {name}: value is too short to protect (min 8 characters)"));
-        }
-        spec.secrets.push(shared::GuardSecret { name, value, hosts });
+        spec.secrets.push(secret);
     }
     let mut allow: Vec<String> = agent_hosts(kind).iter().map(|h| h.to_string()).collect();
     allow.extend(args.allow.iter().map(|h| h.trim().to_ascii_lowercase()));
     allow.dedup();
     spec.allow_hosts = allow;
     spec.allow_ports = args.allow_ports.clone();
+    spec.allow_paths = args.allow_paths.clone();
     Ok(Some(spec))
 }
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **`onyx-guard`: Agent Guard for any agent you start on the server**, from
+  plain ssh, T3, an IDE or a script: `onyx-guard claude`. Secrets are stored
+  once with `onyx secret add <target> NAME` (`ls`, `rm`), kept in onyx-server
+  memory only, and also apply to guarded `onyx agent run` jobs. Guard
+  activity is logged to `~/.local/share/onyx/guard.log`.
+- **Agent Guard now locks files too** (Landlock, Linux 5.13+): guarded agents
+  can't read `~/.ssh`, `~/.aws`, gh/gcloud config, other credentials or
+  onyx-server's data dir, and can write only in the project directory, temp
+  dirs, build caches and their own state. `--allow-path <dir>` adds one.
+
+### Security
+- A guarded agent could previously read onyx-server's auth token and start an
+  unguarded job through the server. The token is now hidden from it.
+
 ## v0.5.0
 
 ### Added

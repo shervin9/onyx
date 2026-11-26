@@ -172,6 +172,37 @@ onyx agent run dev-box --secret ANTHROPIC_API_KEY --secret GITHUB_TOKEN \
   can open TCP connections only to the proxy and allowed ports, without root.
   On older kernels the proxy still works but is advisory, and the job output
   says so.
+- **Credentials and dotfiles are off limits (Linux 5.13+).** The agent can't
+  read `~/.ssh`, `~/.aws`, `~/.kube`, gh/gcloud config, `~/.npmrc`, other
+  agents' sign-in files or onyx-server's own data. It can write only in the
+  job's `--cwd`, temp dirs, build caches (`~/.cache`, `~/.cargo`, `~/.npm`, …)
+  and its own state dir, so it can't plant anything in `~/.bashrc` or
+  `~/.ssh/authorized_keys`. `--allow-path <dir>` adds a writable directory.
+  An agent's own sign-in file (e.g. `~/.claude/.credentials.json`) stays
+  readable unless a secret replaces it, such as `CLAUDE_CODE_OAUTH_TOKEN`.
+#### Guard agents you start yourself: `onyx-guard`
+
+The guard is not tied to `onyx agent run`. Store secrets once, then start any
+agent on the server under the guard, from plain `ssh`, T3, an IDE terminal or
+a script:
+
+```bash
+onyx secret add dev-box ANTHROPIC_API_KEY GITHUB_TOKEN   # on your machine
+onyx secret ls dev-box                                    # names and hosts only
+```
+
+```bash
+cd ~/my-project && onyx-guard claude                      # on the server
+```
+
+`onyx-guard` asks onyx-server for a guard over its local socket, confines
+itself with Landlock and execs the command, which inherits all of the above.
+Stored secrets stay in onyx-server memory (a restart forgets them) and are
+also applied to guarded `onyx agent run` jobs. onyx-server installs
+`onyx-guard` in `~/.local/bin`. Guard activity is logged to
+`~/.local/share/onyx/guard.log`. Flags: `--allow <host>`, `--allow-port <n>`,
+`--allow-path <dir>`.
+
 - HTTPS to hosts with a secret is intercepted with a per-job CA that the job
   trusts through `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`
   and friends; other allowed hosts are tunnelled untouched.
@@ -230,7 +261,8 @@ onyx logs hetzner-dev job_xxx --json
   `~/.local/share/onyx/server.auth_token` with `0600` permissions.
 - Onyx runs commands on your remote machines. Use least-privilege accounts and
   review commands before execution.
-- Agent Guard secrets live only in onyx-server memory for the job's lifetime.
+- Agent Guard secrets live only in onyx-server memory (for the job, or until
+  `onyx secret rm` / a server restart for stored secrets).
   Other processes of the same user cannot read them (the server is
   non-dumpable); root on the server can.
 

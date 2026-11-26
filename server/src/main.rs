@@ -1,5 +1,6 @@
 mod db;
 mod guard;
+mod sandbox;
 mod ports;
 mod replay;
 
@@ -1195,10 +1196,11 @@ async fn handle_exec_start(
 
     // Onyx Guard: start the per-job secrets proxy before spawning the job.
     let (guard_tx, mut guard_rx) = mpsc::unbounded_channel::<String>();
-    let guard = match guard_spec {
+    let allow_paths = guard_spec.as_ref().map(|g| g.allow_paths.clone()).unwrap_or_default();
+    let mut guard = match guard_spec {
         Some(spec) => {
             let dir = onyx_data_dir().join("guard").join(&job_id);
-            match guard::Guard::start(spec, &dir, guard_tx).await {
+            match guard::Guard::start(guard::with_vault(spec), &dir, guard_tx).await {
                 Ok(g) => Some(g),
                 Err(e) => {
                     let reason = format!("exec: {e:#}");
@@ -1248,8 +1250,16 @@ async fn handle_exec_start(
             Ok(())
         });
     }
-    if let Some(g) = &guard {
-        g.confine(&mut cmd);
+    if let Some(g) = &mut guard {
+        let agent = std::path::Path::new(&command[0])
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let job_cwd = match &cwd {
+            Some(d) => std::path::PathBuf::from(d),
+            None => std::env::current_dir().unwrap_or_else(|_| "/".into()),
+        };
+        g.confine(&mut cmd, &agent, &job_cwd, &allow_paths);
     }
 
     let mut child = match cmd.spawn() {
@@ -1806,8 +1816,39 @@ async fn handle_stream(
         Message::JobsList { .. } => handle_jobs_list(send, jobs).await,
         Message::AuditList { limit, .. } => handle_audit_list(send, limit).await,
         Message::SessionsList { .. } => handle_sessions_list(send, sessions).await,
+        msg @ (Message::SecretSet { .. } | Message::SecretRemove { .. } | Message::SecretsList { .. }) => {
+            let mut send = send;
+            if let Some(reply) = secret_reply(&msg) {
+                send_msg(&mut send, &reply).await.ok();
+            }
+            send.finish().ok();
+            Ok(())
+        }
         msg => run_session(send, recv, sessions, msg).await,
     }
+}
+
+/// Answer a secret-vault message (`onyx secret ...`); None for others.
+fn secret_reply(msg: &Message) -> Option<Message> {
+    Some(match msg {
+        Message::SecretSet { secret, .. } => Message::Close {
+            reason: match guard::vault_set(secret.clone()) {
+                Ok(()) => "ok".into(),
+                Err(e) => format!("{e:#}"),
+            },
+        },
+        Message::SecretRemove { name, .. } => Message::Close {
+            reason: if guard::vault_remove(name) {
+                "ok".into()
+            } else {
+                format!("no secret named {name}")
+            },
+        },
+        Message::SecretsList { .. } => Message::SecretsListResponse {
+            secrets: guard::vault_list(),
+        },
+        _ => return None,
+    })
 }
 
 fn message_auth_token_matches(msg: &Message, expected: &str) -> bool {
@@ -1824,7 +1865,11 @@ fn message_auth_token_matches(msg: &Message, expected: &str) -> bool {
         | Message::AuditList { auth_token, .. }
         | Message::SessionsList { auth_token }
         | Message::Kill { auth_token, .. }
-        | Message::OpenUrlRequest { auth_token, .. } => auth_token.as_str(),
+        | Message::OpenUrlRequest { auth_token, .. }
+        | Message::SecretSet { auth_token, .. }
+        | Message::SecretRemove { auth_token, .. }
+        | Message::SecretsList { auth_token }
+        | Message::GuardSessionRequest { auth_token, .. } => auth_token.as_str(),
         _ => "",
     };
     !supplied.is_empty() && constant_time_eq(supplied.as_bytes(), expected.as_bytes())
@@ -2475,6 +2520,13 @@ async fn handle_local_stream(
             send_msg(&mut send, &Message::Close { reason: reason.into() }).await.ok();
             Ok(())
         }
+        Message::GuardSessionRequest { spec, .. } => handle_guard_session(send, recv, spec).await,
+        msg @ (Message::SecretSet { .. } | Message::SecretRemove { .. } | Message::SecretsList { .. }) => {
+            if let Some(reply) = secret_reply(&msg) {
+                send_msg(&mut send, &reply).await.ok();
+            }
+            Ok(())
+        }
         _ => {
             send_msg(
                 &mut send,
@@ -2521,6 +2573,215 @@ fn spawn_local_listener(sessions: Sessions, auth_token: Arc<String>) {
             }
         }
     });
+}
+
+// ── onyx-guard: guard any command run directly on this machine ──────────
+//
+// `onyx-guard claude` works from any shell (plain ssh, T3, an IDE terminal).
+// The wrapper asks this server for a guard over the local socket, confines
+// itself with Landlock (network and files) and execs the command. The guard
+// lives until the socket closes, i.e. until the command and its children
+// exit. Secrets come from `onyx secret add`, kept in server memory only.
+
+fn guard_log_path() -> std::path::PathBuf {
+    onyx_data_dir().join("guard.log")
+}
+
+async fn handle_guard_session(
+    mut send: tokio::net::unix::OwnedWriteHalf,
+    mut recv: tokio::net::unix::OwnedReadHalf,
+    spec: shared::GuardSessionSpec,
+) -> Result<()> {
+    let id = new_job_id()?;
+    let dir = onyx_data_dir().join("guard").join(format!("cmd-{id}"));
+    let mut allow: Vec<String> = shared::agent_hosts(&spec.agent)
+        .iter()
+        .map(|h| h.to_string())
+        .collect();
+    allow.extend(spec.allow_hosts.iter().map(|h| h.trim().to_ascii_lowercase()));
+    allow.dedup();
+    let gspec = guard::with_vault(shared::GuardSpec {
+        allow_hosts: allow,
+        allow_ports: spec.allow_ports.clone(),
+        ..Default::default()
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let g = match guard::Guard::start(gspec, &dir, tx).await {
+        Ok(g) => g,
+        Err(e) => {
+            send_msg(&mut send, &Message::Close { reason: format!("{e:#}") }).await.ok();
+            return Ok(());
+        }
+    };
+    let tag = format!("{} {}", spec.agent, &id[..id.len().min(8)]);
+    tokio::spawn(async move {
+        while let Some(line) = rx.recv().await {
+            let secs = unix_now() % 86400;
+            let stamp = format!("{:02}:{:02}:{:02}Z", secs / 3600, secs / 60 % 60, secs % 60);
+            let entry = format!("{stamp} [{tag}] {}", line.trim_start_matches("[onyx guard] "));
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(guard_log_path()) {
+                use std::io::Write;
+                let _ = f.write_all(entry.as_bytes());
+            }
+        }
+    });
+    let session = shared::GuardSession {
+        env: g.env.clone(),
+        banner: g.banner.clone(),
+        ports: g.ports.clone(),
+        secret_names: g.secret_names.clone(),
+        guard_dir: g.dir.display().to_string(),
+    };
+    send_msg(&mut send, &Message::GuardSessionReady { session }).await?;
+    // Hold the guard until every process sharing the socket has exited.
+    let mut buf = [0u8; 256];
+    while matches!(recv.read(&mut buf).await, Ok(n) if n > 0) {}
+    drop(g);
+    Ok(())
+}
+
+const GUARD_USAGE: &str = "usage: onyx-guard [--allow <host>] [--allow-port <n>] [--allow-path <dir>] [--] <command> [args...]
+
+Runs <command> with Onyx Guard: it sees placeholders for the secrets stored
+with `onyx secret add <host> NAME` (from your machine), reaches only its own
+API and hosts you allow, can't read ~/.ssh and other credentials, and can
+write only in the current project directory, temp dirs and caches.
+Guard activity is logged to ~/.local/share/onyx/guard.log.
+
+  --allow <host>      also allow this host (*.example.com for subdomains)
+  --allow-port <n>    allow direct TCP connections to port n (e.g. a local DB)
+  --allow-path <dir>  also allow writes under <dir>";
+
+/// `onyx-guard [flags] <command>`: confine this process and exec `command`.
+fn run_guard_wrapper(args: Vec<String>) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let mut spec = shared::GuardSessionSpec::default();
+    let mut allow_paths: Vec<String> = Vec::new();
+    let mut command: Vec<String> = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--allow" => spec.allow_hosts.push(it.next().context("--allow requires a host")?),
+            "--allow-port" => {
+                let raw = it.next().context("--allow-port requires a port")?;
+                let port = raw.parse::<u16>().ok().filter(|p| *p > 0);
+                spec.allow_ports.push(port.with_context(|| format!("--allow-port: invalid port '{raw}'"))?);
+            }
+            "--allow-path" => allow_paths.push(it.next().context("--allow-path requires a directory")?),
+            "-h" | "--help" => {
+                println!("{GUARD_USAGE}");
+                return Ok(());
+            }
+            "--" => {
+                command.extend(it.by_ref());
+                break;
+            }
+            other if other.starts_with('-') => anyhow::bail!("onyx-guard: unknown flag {other}\n\n{GUARD_USAGE}"),
+            _ => {
+                command.push(a);
+                command.extend(it.by_ref());
+                break;
+            }
+        }
+    }
+    if command.is_empty() {
+        anyhow::bail!("{GUARD_USAGE}");
+    }
+    if std::env::var_os("ONYX_GUARD").is_some() {
+        anyhow::bail!("onyx-guard: already running under Onyx Guard");
+    }
+    let agent = std::path::Path::new(&command[0])
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    spec.agent = agent.clone();
+
+    let token = std::fs::read_to_string(onyx_data_dir().join("server.auth_token"))
+        .context("onyx-server has never run here (connect once with `onyx <host>`)")?
+        .trim()
+        .to_string();
+    let mut sock = std::os::unix::net::UnixStream::connect(local_socket_path())
+        .context("onyx-server is not running here (connect once with `onyx <host>` to start it)")?;
+    let payload = shared::encode(&Message::GuardSessionRequest {
+        auth_token: token,
+        spec,
+    })?;
+    sock.write_all(&(payload.len() as u32).to_le_bytes())?;
+    sock.write_all(&payload)?;
+    let mut len = [0u8; 4];
+    sock.read_exact(&mut len)?;
+    let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+    sock.read_exact(&mut buf)?;
+    let session = match shared::decode(&buf)? {
+        Message::GuardSessionReady { session } => session,
+        Message::Close { reason } => anyhow::bail!("onyx-guard: {reason}"),
+        other => anyhow::bail!("onyx-guard: unexpected reply {other:?}"),
+    };
+    // The command inherits the socket; the server ends the guard when the
+    // last process holding it exits.
+    unsafe {
+        let fd = sock.as_raw_fd();
+        libc::fcntl(fd, libc::F_SETFD, libc::fcntl(fd, libc::F_GETFD) & !libc::FD_CLOEXEC);
+    }
+    std::mem::forget(sock);
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
+    let plan = guard::sandbox_plan(
+        &session.ports,
+        &session.secret_names,
+        std::path::Path::new(&session.guard_dir),
+        &agent,
+        &cwd,
+        &allow_paths,
+    );
+    let rs = sandbox::build(&plan);
+    let mut banner = session.banner.clone();
+    banner.push_str(&sandbox::Ruleset::describe(rs.as_ref(), &plan));
+    if session.secret_names.is_empty() {
+        banner.push_str(" · no secrets stored (from your machine: onyx secret add <host> NAME)");
+    }
+    banner.push_str(" · log: ~/.local/share/onyx/guard.log");
+    eprintln!("{banner}");
+    if let Some(rs) = &rs {
+        sandbox::apply(rs.fd).context("onyx-guard: applying Landlock")?;
+    }
+    let err = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .envs(session.env)
+        .exec();
+    anyhow::bail!("onyx-guard: {}: {err}", command[0])
+}
+
+/// Make `onyx-guard` available: in onyx's shim dir, and in ~/.local/bin
+/// (on PATH in most login shells) unless something else already uses it.
+fn install_guard_command() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let ours = |p: &std::path::Path| match std::fs::read_link(p) {
+        Ok(t) => t == exe || t.starts_with(onyx_data_dir()) || t.to_string_lossy().contains("onyx-server"),
+        Err(_) => false,
+    };
+    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    for dir in [onyx_data_dir().join("bin"), home.join(".local/bin")] {
+        if std::fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        let link = dir.join("onyx-guard");
+        if link.symlink_metadata().is_ok() {
+            if !ours(&link) {
+                continue;
+            }
+            if std::fs::read_link(&link).ok().as_deref() == Some(exe.as_path()) {
+                continue;
+            }
+            let _ = std::fs::remove_file(&link);
+        }
+        let _ = std::os::unix::fs::symlink(&exe, &link);
+    }
 }
 
 /// Install `<data_dir>/bin/xdg-open`, which session shells find first on
@@ -2631,7 +2892,12 @@ async fn run_bridge() -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let argv0 = std::env::args().next().unwrap_or_default();
+    if argv0.rsplit('/').next() == Some("onyx-guard") {
+        return run_guard_wrapper(std::env::args().skip(1).collect());
+    }
     match std::env::args().nth(1).as_deref() {
+        Some("guard") => return run_guard_wrapper(std::env::args().skip(2).collect()),
         Some("bridge") => return run_bridge().await,
         Some("open") => return run_open(std::env::args().skip(2).collect()).await,
         _ => {}
@@ -2674,6 +2940,7 @@ async fn main() -> Result<()> {
     let auth_token = Arc::new(auth_token);
     spawn_local_listener(sessions.clone(), auth_token.clone());
     install_open_shim();
+    install_guard_command();
     let endpoint = Endpoint::server(server_cfg, addr)?;
     let bound = endpoint.local_addr()?;
     println!("[server] listening on {bound}  (ALPN: onyx)");

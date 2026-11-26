@@ -264,7 +264,9 @@
           <li>Real keys stay in onyx-server memory, never on disk</li>
           <li>Swapped into request headers only, so they can't be posted anywhere</li>
           <li>Every other destination is blocked and shown in the job log</li>
-          <li>Locked by Linux Landlock: no root, no way around the proxy</li>
+          <li>Can't read <code>~/.ssh</code> or other credentials, writes only in your project</li>
+          <li>Guards agents you start anywhere: <code>onyx-guard claude</code> from ssh, T3 or your IDE</li>
+          <li>Locked by Linux Landlock: no root, no way around it</li>
         </ul>
       </div>
       <div class="split-visual reveal">
