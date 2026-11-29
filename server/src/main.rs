@@ -982,6 +982,7 @@ async fn handle_proxy_message(
 // order-of-arrival between the two streams is preserved (every chunk still
 // gets a unique seq, so attachers can distinguish them).
 
+#[allow(clippy::too_many_arguments)]
 async fn job_runner(
     jobs: Jobs,
     job_id: String,

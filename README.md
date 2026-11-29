@@ -200,10 +200,10 @@ itself with Landlock and runs the command, which inherits all of the above.
 When the command exits you get a receipt:
 
 ```
-── onyx guard · claude · 3m41s ─────────────────────────────
-  ✓ api.anthropic.com    41 connections
-  ✓ api.github.com        4 connections · GITHUB_TOKEN injected ×4
-  ✗ drop.evil.sh       BLOCKED ×2
+── onyx guard · claude · 9s ────────────────────────────────
+  ✓ api.anthropic.com            6 connections
+  ✓ api.github.com               1 connection · GITHUB_TOKEN injected ×1
+  ✗ collect.attacker.example  BLOCKED
   🔒 it only ever saw placeholders for GITHUB_TOKEN
   🔒 kernel-hidden: ~/.ssh, ~/.aws, ~/.kube, cloud and git tokens, onyx's own token
   🔒 writes only in ~/shop, /tmp and build caches

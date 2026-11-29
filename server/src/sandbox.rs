@@ -282,10 +282,7 @@ pub fn receipt_notes(rs: Option<&Ruleset>, plan: &Plan) -> Vec<String> {
     }
     match rs {
         Some(r) if r.fs => {
-            notes.push(format!(
-                "kernel-hidden: ~/.ssh, ~/.aws, ~/.kube, cloud and git tokens, onyx's own token (+{} more)",
-                HIDDEN.len().saturating_sub(3)
-            ));
+            notes.push("kernel-hidden: ~/.ssh, ~/.aws, ~/.kube, cloud and git tokens, onyx's own token".to_string());
             notes.push(match &plan.project {
                 Some(p) => format!("writes only in {}, /tmp and build caches", tilde(p)),
                 None => "no writes outside /tmp and build caches".to_string(),
