@@ -22,8 +22,8 @@ use anyhow::{bail, Context, Result};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
 use crate::sandbox;
-use shared::{GuardSecret, GuardSpec, SecretInfo};
-use std::collections::{HashMap, HashSet};
+use shared::{GuardHostStat, GuardSecret, GuardSpec, SecretInfo};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -187,7 +187,10 @@ pub struct Guard {
     pub ports: Vec<u16>,
     pub secret_names: Vec<String>,
     ruleset: Option<sandbox::Ruleset>,
+    /// What the file/network lock enforces, for the receipt (set by `confine`).
+    pub lock_notes: Vec<String>,
     pub dir: PathBuf,
+    stats: Stats,
     listener_task: tokio::task::JoinHandle<()>,
 }
 
@@ -297,7 +300,9 @@ impl Guard {
             banner.push_str(&format!(" · also allowed: {}", policy.allow.join(", ")));
         }
 
+        let stats = Stats::default();
         let state = Arc::new(ProxyState {
+            stats: stats.clone(),
             policy,
             ca,
             leaf_cache: Mutex::new(HashMap::new()),
@@ -321,7 +326,9 @@ impl Guard {
             ports,
             secret_names,
             ruleset: None,
+            lock_notes: Vec::new(),
             dir: job_dir.to_path_buf(),
+            stats,
             listener_task,
         })
     }
@@ -338,6 +345,7 @@ impl Guard {
         let plan = self.plan(agent, cwd, extra_write);
         let rs = sandbox::build(&plan);
         self.banner.push_str(&sandbox::Ruleset::describe(rs.as_ref(), &plan));
+        self.lock_notes = sandbox::receipt_notes(rs.as_ref(), &plan);
         if let Some(rs) = &rs {
             let fd = rs.fd;
             // SAFETY: only async-signal-safe syscalls run in the child.
@@ -347,6 +355,110 @@ impl Guard {
         }
         self.ruleset = rs;
     }
+
+    /// A handle that reads this guard's activity, usable after it moves.
+    pub fn stats(&self) -> GuardStats {
+        GuardStats(self.stats.clone())
+    }
+
+    pub fn report(&self) -> Vec<GuardHostStat> {
+        self.stats().report()
+    }
+}
+
+#[derive(Clone)]
+pub struct GuardStats(Stats);
+
+impl GuardStats {
+    /// Per-host activity so far: allowed hosts by traffic, then blocked ones.
+    pub fn report(&self) -> Vec<GuardHostStat> {
+        let stats = self.0.lock().unwrap();
+        let mut v: Vec<GuardHostStat> = stats
+            .iter()
+            .map(|(host, h)| GuardHostStat {
+                host: host.clone(),
+                allowed: h.allowed,
+                count: h.count,
+                injected: h.injected.iter().map(|(k, n)| (k.clone(), *n)).collect(),
+            })
+            .collect();
+        v.sort_by(|a, b| b.allowed.cmp(&a.allowed).then(b.count.cmp(&a.count)).then(a.host.cmp(&b.host)));
+        v
+    }
+}
+
+// ── Receipt ─────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct HostStat {
+    allowed: bool,
+    count: u32,
+    injected: BTreeMap<String, u32>,
+}
+
+type Stats = Arc<Mutex<BTreeMap<String, HostStat>>>;
+
+/// Rows shown before the rest are summarised as "+N more".
+const RECEIPT_ROWS: usize = 12;
+
+/// The end-of-session summary: what the command reached, what was blocked,
+/// which secrets were used where, and what the lock kept out of reach.
+pub fn receipt(agent: &str, elapsed: Duration, hosts: &[GuardHostStat], notes: &[String], color: bool) -> String {
+    let (green, red, dim, reset) = if color {
+        ("\x1b[32m", "\x1b[31m", "\x1b[2m", "\x1b[0m")
+    } else {
+        ("", "", "", "")
+    };
+    let secs = elapsed.as_secs();
+    let took = if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, secs / 60 % 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    };
+    let title = format!("── onyx guard · {agent} · {took} ");
+    let width = 60usize.max(title.chars().count() + 4);
+    let mut out = format!("{dim}{title}{}{reset}\n", "─".repeat(width - title.chars().count()));
+
+    let col = hosts.iter().take(RECEIPT_ROWS).map(|h| h.host.chars().count()).max().unwrap_or(0).min(36);
+    if hosts.is_empty() {
+        out.push_str(&format!("  {dim}no network activity{reset}\n"));
+    }
+    for h in hosts.iter().take(RECEIPT_ROWS) {
+        let host: String = h.host.chars().take(36).collect();
+        if h.allowed {
+            let mut line = format!(
+                "  {green}✓{reset} {host:<col$}  {:>4} {}",
+                h.count,
+                if h.count == 1 { "connection" } else { "connections" }
+            );
+            for (name, n) in &h.injected {
+                line.push_str(&format!(" · {name} injected ×{n}"));
+            }
+            out.push_str(&line);
+        } else {
+            out.push_str(&format!(
+                "  {red}✗ {host:<col$}  BLOCKED{reset}{}",
+                if h.count > 1 { format!(" ×{}", h.count) } else { String::new() }
+            ));
+        }
+        out.push('\n');
+    }
+    if hosts.len() > RECEIPT_ROWS {
+        let rest = &hosts[RECEIPT_ROWS..];
+        let blocked = rest.iter().filter(|h| !h.allowed).count();
+        out.push_str(&format!(
+            "  {dim}+{} more hosts ({} allowed, {blocked} blocked) · see ~/.local/share/onyx/guard.log{reset}\n",
+            rest.len(),
+            rest.len() - blocked
+        ));
+    }
+    for n in notes {
+        out.push_str(&format!("  {green}🔒{reset} {n}\n"));
+    }
+    out.push_str(&format!("{dim}{}{reset}\n", "─".repeat(width)));
+    out
 }
 
 /// The sandbox plan for a guarded command (also used by `onyx-guard`,
@@ -433,11 +545,24 @@ struct ProxyState {
     leaf_cache: Mutex<HashMap<String, Arc<rustls::ServerConfig>>>,
     upstream: Arc<rustls::ClientConfig>,
     events: mpsc::UnboundedSender<String>,
+    stats: Stats,
     /// host → number of times reported (allowed hosts are reported once).
     reported: Mutex<HashMap<String, u32>>,
 }
 
 impl ProxyState {
+    fn count(&self, host: &str, allowed: bool) {
+        let mut s = self.stats.lock().unwrap();
+        let h = s.entry(host.to_string()).or_default();
+        h.allowed = allowed;
+        h.count += 1;
+    }
+
+    fn count_injected(&self, host: &str, secret: &str) {
+        let mut s = self.stats.lock().unwrap();
+        *s.entry(host.to_string()).or_default().injected.entry(secret.to_string()).or_insert(0) += 1;
+    }
+
     fn report_allowed(&self, host: &str, secrets: &[&Secret]) {
         let mut r = self.reported.lock().unwrap();
         let key = format!("+{host}");
@@ -481,6 +606,7 @@ async fn handle_client(mut sock: TcpStream, state: Arc<ProxyState>) -> Result<()
             .and_then(|r| r.split(['/', ':']).next())
             .unwrap_or(&target)
             .to_string();
+        state.count(&format!("http://{host}"), false);
         state.report_blocked(&format!("http://{host} (plain HTTP)"));
         return deny(
             &mut sock,
@@ -492,7 +618,9 @@ async fn handle_client(mut sock: TcpStream, state: Arc<ProxyState>) -> Result<()
     let Some((host, port)) = split_host_port(&target) else {
         return deny(&mut sock, "onyx guard: bad CONNECT target\n").await;
     };
+    let label = if port == 443 { host.clone() } else { format!("{host}:{port}") };
     if !state.policy.allowed(&host) {
+        state.count(&label, false);
         state.report_blocked(&format!("{host}:{port}"));
         return deny(
             &mut sock,
@@ -515,6 +643,7 @@ async fn handle_client(mut sock: TcpStream, state: Arc<ProxyState>) -> Result<()
     sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
 
     let secrets = state.policy.secrets_for(&host);
+    state.count(&label, true);
     state.report_allowed(&host, &secrets);
     if secrets.is_empty() {
         let (mut a, mut b) = (sock, upstream);
@@ -552,7 +681,9 @@ async fn intercept(
     let (mut up_r, mut up_w) = tokio::io::split(up_tls);
 
     let requests = async move {
-        let r = forward_requests(BufReader::new(agent_r), &mut up_w, &inject).await;
+        let names: Vec<&str> = secrets.iter().map(|s| s.name.as_str()).collect();
+        let mark = |i: usize| state.count_injected(host, names[i]);
+        let r = forward_requests(BufReader::new(agent_r), &mut up_w, &inject, &mark).await;
         let _ = up_w.shutdown().await;
         r
     };
@@ -577,7 +708,12 @@ async fn intercept(
 
 /// Forward HTTP/1.1 requests, substituting placeholders in header blocks
 /// only. Bodies (Content-Length or chunked) pass through byte for byte.
-async fn forward_requests<R, W>(mut r: BufReader<R>, w: &mut W, inject: &[(Vec<u8>, Vec<u8>)]) -> Result<()>
+async fn forward_requests<R, W>(
+    mut r: BufReader<R>,
+    w: &mut W,
+    inject: &[(Vec<u8>, Vec<u8>)],
+    injected: &(dyn Fn(usize) + Sync),
+) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -598,6 +734,11 @@ where
             }
             if head.len() > MAX_HEAD {
                 bail!("request head too large");
+            }
+        }
+        for (i, (fake, _)) in inject.iter().enumerate() {
+            if head.windows(fake.len()).any(|w| w == fake.as_slice()) {
+                injected(i);
             }
         }
         replace_all(&mut head, inject);
@@ -837,12 +978,39 @@ mod tests {
         let req = b"POST /gists HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer FAKEFAKE\r\nContent-Length: 8\r\n\r\nFAKEFAKE\
 GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nX-Key: FAKEFAKE\r\n\r\n8\r\nFAKEFAKE\r\n0\r\n\r\n";
         let mut out = Vec::new();
-        forward_requests(BufReader::new(&req[..]), &mut out, &inject).await.unwrap();
+        let hits = std::sync::atomic::AtomicUsize::new(0);
+        let mark = |_| {
+            hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+        forward_requests(BufReader::new(&req[..]), &mut out, &inject, &mark).await.unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("Authorization: Bearer REALREAL"));
         assert!(text.contains("X-Key: REALREAL"));
         assert!(text.contains("\r\n\r\nFAKEFAKE")); // CL body untouched
         assert!(text.contains("8\r\nFAKEFAKE\r\n0")); // chunked body untouched
         assert_eq!(text.len(), req.len());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 2, "one per request head, none for bodies");
+    }
+
+    #[test]
+    fn receipt_lists_allowed_then_blocked() {
+        let hosts = vec![
+            GuardHostStat { host: "api.anthropic.com".into(), allowed: true, count: 38, injected: vec![] },
+            GuardHostStat {
+                host: "api.github.com".into(),
+                allowed: true,
+                count: 3,
+                injected: vec![("GITHUB_TOKEN".into(), 3)],
+            },
+            GuardHostStat { host: "attacker.example".into(), allowed: false, count: 2, injected: vec![] },
+        ];
+        let notes = vec!["hidden from it: ~/.ssh".to_string()];
+        let r = receipt("claude", Duration::from_secs(252), &hosts, &notes, false);
+        assert!(r.starts_with("── onyx guard · claude · 4m12s "));
+        assert!(r.contains("✓ api.anthropic.com    38 connections\n"));
+        assert!(r.contains("GITHUB_TOKEN injected ×3"));
+        assert!(r.contains("✗ attacker.example   BLOCKED ×2"));
+        assert!(r.contains("🔒 hidden from it: ~/.ssh"));
+        assert!(!r.contains('\x1b'));
     }
 }

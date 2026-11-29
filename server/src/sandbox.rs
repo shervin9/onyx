@@ -265,6 +265,41 @@ impl Ruleset {
     }
 }
 
+/// Short lines for the end-of-session receipt: what stayed out of reach.
+pub fn receipt_notes(rs: Option<&Ruleset>, plan: &Plan) -> Vec<String> {
+    let home = canon(&plan.home);
+    let tilde = |p: &Path| match p.strip_prefix(&home) {
+        Ok(rel) if rel.as_os_str().is_empty() => "~".to_string(),
+        Ok(rel) => format!("~/{}", rel.display()),
+        Err(_) => p.display().to_string(),
+    };
+    let mut notes = Vec::new();
+    if !plan.secret_names.is_empty() {
+        notes.push(format!(
+            "it only ever saw placeholders for {}",
+            plan.secret_names.join(", ")
+        ));
+    }
+    match rs {
+        Some(r) if r.fs => {
+            notes.push(format!(
+                "kernel-hidden: ~/.ssh, ~/.aws, ~/.kube, cloud and git tokens, onyx's own token (+{} more)",
+                HIDDEN.len().saturating_sub(3)
+            ));
+            notes.push(match &plan.project {
+                Some(p) => format!("writes only in {}, /tmp and build caches", tilde(p)),
+                None => "no writes outside /tmp and build caches".to_string(),
+            });
+        }
+        _ => notes.push("files not locked (Landlock needs Linux 5.13+)".to_string()),
+    }
+    notes.push(match rs {
+        Some(r) if r.net => "egress locked by the kernel: no way around the proxy".to_string(),
+        _ => "egress via the proxy (kernel lock needs Linux 6.7+)".to_string(),
+    });
+    notes
+}
+
 #[cfg(target_os = "linux")]
 mod ll {
     pub const SYS_CREATE_RULESET: libc::c_long = 444;

@@ -990,6 +990,7 @@ async fn job_runner(
     mut stderr: tokio::process::ChildStderr,
     mut shutdown_rx: oneshot::Receiver<()>,
     timeout_secs: Option<u64>,
+    mut epilogue: Option<Box<dyn FnOnce() -> String + Send>>,
 ) {
     let timeout_fut = async {
         match timeout_secs {
@@ -1064,8 +1065,12 @@ async fn job_runner(
                 };
 
                 let finished_at_unix = unix_now();
+                let tail = epilogue.take().map(|f| f());
                 let mut locked = jobs.lock().unwrap();
                 let durable = locked.get_mut(&job_id).map(|meta| {
+                    if let Some(text) = tail {
+                        job_push_chunk(meta, StdStream::Stderr, text.into_bytes());
+                    }
                     meta.status = status_enum;
                     meta.exit_code = code;
                     meta.finished_at = Some(Instant::now());
@@ -1365,6 +1370,17 @@ async fn handle_exec_start(
     // `--detach` works: the client can drop the stream and come back later.
     let jobs_bg = jobs.clone();
     let job_id_bg = job_id.clone();
+    let epilogue: Option<Box<dyn FnOnce() -> String + Send>> = guard.as_ref().map(|g| {
+        let stats = g.stats();
+        let notes = g.lock_notes.clone();
+        let agent = std::path::Path::new(&command[0])
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let started = Instant::now();
+        Box::new(move || format!("\n{}", guard::receipt(&agent, started.elapsed(), &stats.report(), &notes, false)))
+            as Box<dyn FnOnce() -> String + Send>
+    });
     tokio::spawn(async move {
         job_runner(
             jobs_bg,
@@ -1374,6 +1390,7 @@ async fn handle_exec_start(
             stderr,
             shutdown_rx,
             timeout_secs,
+            epilogue,
         )
         .await;
         // The proxy (and the real secrets it holds) dies with the job.
@@ -2614,15 +2631,10 @@ async fn handle_guard_session(
         }
     };
     let tag = format!("{} {}", spec.agent, &id[..id.len().min(8)]);
+    let log_tag = tag.clone();
     tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
-            let secs = unix_now() % 86400;
-            let stamp = format!("{:02}:{:02}:{:02}Z", secs / 3600, secs / 60 % 60, secs % 60);
-            let entry = format!("{stamp} [{tag}] {}", line.trim_start_matches("[onyx guard] "));
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(guard_log_path()) {
-                use std::io::Write;
-                let _ = f.write_all(entry.as_bytes());
-            }
+            guard_log(&log_tag, line.trim_start_matches("[onyx guard] "));
         }
     });
     let session = shared::GuardSession {
@@ -2633,24 +2645,57 @@ async fn handle_guard_session(
         guard_dir: g.dir.display().to_string(),
     };
     send_msg(&mut send, &Message::GuardSessionReady { session }).await?;
-    // Hold the guard until every process sharing the socket has exited.
-    let mut buf = [0u8; 256];
-    while matches!(recv.read(&mut buf).await, Ok(n) if n > 0) {}
+    // Hold the guard until every process sharing the socket has exited. The
+    // wrapper asks for a report when its command exits. The command holds
+    // the socket too, so frames are size-capped and anything odd just ends
+    // the conversation (the guard still lives until EOF).
+    loop {
+        let mut len = [0u8; 4];
+        if recv.read_exact(&mut len).await.is_err() {
+            break;
+        }
+        let n = u32::from_le_bytes(len) as usize;
+        let mut buf = vec![0u8; n];
+        if n > 4096 || recv.read_exact(&mut buf).await.is_err() {
+            let mut sink = [0u8; 256];
+            while matches!(recv.read(&mut sink).await, Ok(n) if n > 0) {}
+            break;
+        }
+        if let Ok(Message::GuardReportRequest) = shared::decode(&buf) {
+            send_msg(&mut send, &Message::GuardReport { hosts: g.report() }).await.ok();
+        }
+    }
+    let hosts = g.report();
+    let blocked: u32 = hosts.iter().filter(|h| !h.allowed).map(|h| h.count).sum();
+    let allowed: u32 = hosts.iter().filter(|h| h.allowed).map(|h| h.count).sum();
+    guard_log(&tag, &format!("ended · {allowed} connections allowed · {blocked} blocked\n"));
     drop(g);
     Ok(())
 }
 
-const GUARD_USAGE: &str = "usage: onyx-guard [--allow <host>] [--allow-port <n>] [--allow-path <dir>] [--] <command> [args...]
+/// Append one line to guard.log, as `HH:MM:SSZ [agent id] line`.
+fn guard_log(tag: &str, line: &str) {
+    use std::io::Write;
+    let secs = unix_now() % 86400;
+    let stamp = format!("{:02}:{:02}:{:02}Z", secs / 3600, secs / 60 % 60, secs % 60);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(guard_log_path()) {
+        let _ = f.write_all(format!("{stamp} [{tag}] {line}").as_bytes());
+    }
+}
+
+const GUARD_USAGE: &str = "usage: onyx-guard [--allow <host>] [--allow-port <n>] [--allow-path <dir>] [--no-receipt] [--] <command> [args...]
 
 Runs <command> with Onyx Guard: it sees placeholders for the secrets stored
 with `onyx secret add <host> NAME` (from your machine), reaches only its own
 API and hosts you allow, can't read ~/.ssh and other credentials, and can
 write only in the current project directory, temp dirs and caches.
-Guard activity is logged to ~/.local/share/onyx/guard.log.
+When it exits you get a receipt: hosts reached, hosts blocked, where each
+secret was used. Guard activity is also logged to ~/.local/share/onyx/guard.log.
 
   --allow <host>      also allow this host (*.example.com for subdomains)
   --allow-port <n>    allow direct TCP connections to port n (e.g. a local DB)
-  --allow-path <dir>  also allow writes under <dir>";
+  --allow-path <dir>  also allow writes under <dir>
+  --no-receipt        don't print the summary when the command exits";
 
 /// `onyx-guard [flags] <command>`: confine this process and exec `command`.
 fn run_guard_wrapper(args: Vec<String>) -> Result<()> {
@@ -2660,6 +2705,7 @@ fn run_guard_wrapper(args: Vec<String>) -> Result<()> {
 
     let mut spec = shared::GuardSessionSpec::default();
     let mut allow_paths: Vec<String> = Vec::new();
+    let mut receipt = true;
     let mut command: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -2671,6 +2717,7 @@ fn run_guard_wrapper(args: Vec<String>) -> Result<()> {
                 spec.allow_ports.push(port.with_context(|| format!("--allow-port: invalid port '{raw}'"))?);
             }
             "--allow-path" => allow_paths.push(it.next().context("--allow-path requires a directory")?),
+            "--no-receipt" => receipt = false,
             "-h" | "--help" => {
                 println!("{GUARD_USAGE}");
                 return Ok(());
@@ -2726,7 +2773,6 @@ fn run_guard_wrapper(args: Vec<String>) -> Result<()> {
         let fd = sock.as_raw_fd();
         libc::fcntl(fd, libc::F_SETFD, libc::fcntl(fd, libc::F_GETFD) & !libc::FD_CLOEXEC);
     }
-    std::mem::forget(sock);
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
     let plan = guard::sandbox_plan(
@@ -2748,11 +2794,47 @@ fn run_guard_wrapper(args: Vec<String>) -> Result<()> {
     if let Some(rs) = &rs {
         sandbox::apply(rs.fd).context("onyx-guard: applying Landlock")?;
     }
-    let err = std::process::Command::new(&command[0])
-        .args(&command[1..])
-        .envs(session.env)
-        .exec();
-    anyhow::bail!("onyx-guard: {}: {err}", command[0])
+    let mut cmd = std::process::Command::new(&command[0]);
+    cmd.args(&command[1..]).envs(session.env);
+    if !receipt {
+        let err = cmd.exec();
+        anyhow::bail!("onyx-guard: {}: {err}", command[0]);
+    }
+
+    // Stay around (confined too) to print the receipt when the command exits.
+    let started = std::time::Instant::now();
+    let mut child = cmd.spawn().with_context(|| format!("onyx-guard: {}", command[0]))?;
+    static CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    extern "C" fn forward(sig: libc::c_int) {
+        let pid = CHILD.load(std::sync::atomic::Ordering::Relaxed);
+        if pid > 0 {
+            unsafe { libc::kill(pid, sig) };
+        }
+    }
+    CHILD.store(child.id() as i32, std::sync::atomic::Ordering::Relaxed);
+    // Like `time`: the terminal already sends ^C/^\ to the command; a TERM
+    // or HUP aimed at us is passed on.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+        libc::signal(libc::SIGTERM, forward as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, forward as *const () as libc::sighandler_t);
+    }
+    let status = child.wait()?;
+
+    let request = shared::encode(&Message::GuardReportRequest)?;
+    sock.write_all(&(request.len() as u32).to_le_bytes())?;
+    sock.write_all(&request)?;
+    sock.read_exact(&mut len)?;
+    let mut buf = vec![0u8; (u32::from_le_bytes(len) as usize).min(1 << 20)];
+    sock.read_exact(&mut buf)?;
+    if let Message::GuardReport { hosts } = shared::decode(&buf)? {
+        let color = unsafe { libc::isatty(2) } == 1;
+        let notes = sandbox::receipt_notes(rs.as_ref(), &plan);
+        eprint!("\n{}", guard::receipt(&agent, started.elapsed(), &hosts, &notes, color));
+    }
+    use std::os::unix::process::ExitStatusExt;
+    std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
 
 /// Make `onyx-guard` available: in onyx's shim dir, and in ~/.local/bin

@@ -117,6 +117,18 @@ pub struct GuardSession {
     pub guard_dir: String,
 }
 
+/// Per-host guard activity, for the end-of-session receipt.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuardHostStat {
+    /// Host name (`host:port` for a non-443 port, `http://host` for plain HTTP).
+    pub host: String,
+    pub allowed: bool,
+    /// Connections allowed, or attempts blocked.
+    pub count: u32,
+    /// Secrets swapped in for this host: (name, requests).
+    pub injected: Vec<(String, u32)>,
+}
+
 impl std::fmt::Debug for GuardSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GuardSession")
@@ -412,6 +424,11 @@ pub enum Message {
     },
     /// Server → `onyx-guard`: the guard is running.
     GuardSessionReady { session: GuardSession },
+    /// `onyx-guard` → server, on the session stream: what has the guard
+    /// seen so far? Answered with `GuardReport`.
+    GuardReportRequest,
+    /// Server → `onyx-guard`: per-host activity, for the receipt.
+    GuardReport { hosts: Vec<GuardHostStat> },
 }
 
 /// Serialize a message to bytes (length-prefix framing is caller's job).
