@@ -85,7 +85,7 @@
     <section class="doc-section">
       <h2>Agent Guard</h2>
       <p><span class="inline-code">onyx agent run</span> runs Claude Code, Codex or Gemini as a job. With <span class="inline-code">--secret NAME</span> the agent only sees a same-length placeholder. onyx-server puts the real value (read from your local environment, kept in server memory only) into request headers for that secret's hosts, and blocks every other destination. On Linux 6.7+ Landlock keeps the agent from bypassing the proxy. It also can't read <span class="inline-code">~/.ssh</span> or other credentials, and writes only in the project directory, temp dirs and caches.</p>
-      <p>To guard an agent you start yourself (plain ssh, T3, an IDE), store secrets once with <span class="inline-code">onyx secret add</span>, then run it on the server through <span class="inline-code">onyx-guard</span>. Stored secrets live in onyx-server memory only.</p>
+      <p>To guard an agent you start yourself (plain ssh, T3, an IDE), store secrets once with <span class="inline-code">onyx secret add</span>, then run it on the server through <span class="inline-code">onyx-guard</span>. Stored secrets live in onyx-server memory only. When the agent exits, Onyx prints a receipt: hosts reached, hosts blocked, and where each secret was injected.</p>
       <div class="mini-grid">
         <article class="code-panel">
           <div class="panel-head">known key</div>

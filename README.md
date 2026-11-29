@@ -196,12 +196,27 @@ cd ~/my-project && onyx-guard claude                      # on the server
 ```
 
 `onyx-guard` asks onyx-server for a guard over its local socket, confines
-itself with Landlock and execs the command, which inherits all of the above.
+itself with Landlock and runs the command, which inherits all of the above.
+When the command exits you get a receipt:
+
+```
+── onyx guard · claude · 3m41s ─────────────────────────────
+  ✓ api.anthropic.com    41 connections
+  ✓ api.github.com        4 connections · GITHUB_TOKEN injected ×4
+  ✗ drop.evil.sh       BLOCKED ×2
+  🔒 it only ever saw placeholders for GITHUB_TOKEN
+  🔒 kernel-hidden: ~/.ssh, ~/.aws, ~/.kube, cloud and git tokens, onyx's own token
+  🔒 writes only in ~/shop, /tmp and build caches
+  🔒 egress locked by the kernel: no way around the proxy
+────────────────────────────────────────────────────────────
+```
+
 Stored secrets stay in onyx-server memory (a restart forgets them) and are
 also applied to guarded `onyx agent run` jobs. onyx-server installs
 `onyx-guard` in `~/.local/bin`. Guard activity is logged to
 `~/.local/share/onyx/guard.log`. Flags: `--allow <host>`, `--allow-port <n>`,
-`--allow-path <dir>`.
+`--allow-path <dir>`, `--no-receipt`. Guarded `onyx agent run` jobs end
+with the same receipt.
 
 - HTTPS to hosts with a secret is intercepted with a per-job CA that the job
   trusts through `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`

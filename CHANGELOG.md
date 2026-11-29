@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## v0.6.0
 
 ### Added
+- **Guard receipts.** When a guarded agent exits, Onyx prints a summary:
+  every host it reached, every host it was blocked from, which secret was
+  injected where and how often, and what the file and network lock kept out
+  of reach. Works for `onyx-guard` and `onyx agent run --guard`
+  (`--no-receipt` turns it off). guard.log gets a one-line summary too.
 - **`onyx-guard`: Agent Guard for any agent you start on the server**, from
   plain ssh, T3, an IDE or a script: `onyx-guard claude`. Secrets are stored
   once with `onyx secret add <target> NAME` (`ls`, `rm`), kept in onyx-server

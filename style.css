@@ -532,7 +532,7 @@ h1 { font-size: clamp(2.5rem, 6.4vw, 4.6rem); margin-bottom: 1.4rem; }
 .split-visual { position: relative; padding-bottom: 3.5rem; }
 .ports-term .term-body { min-height: 250px; }
 .split-rev .split-visual { order: -1; padding-bottom: 0; }
-.agent-term .term-body { min-height: 290px; }
+.agent-term .term-body { min-height: 480px; }
 .agent-term .term-title { text-align: left; }
 .ln-guard { color: var(--accent-2); }
 .ln-block { color: var(--red); }
