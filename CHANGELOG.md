@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **`onyx commerce …`** runs `onyx-commerce` (Onyx Commerce), git-style: other
+  Onyx products ship as their own `onyx-<product>` binary. `commerce` is now a
+  reserved first word, like `exec` or `doctor`.
+
 ## v0.6.0
 
 ### Added
