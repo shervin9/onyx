@@ -1391,6 +1391,7 @@ USAGE
   onyx secret ls  <target> | rm <target> NAME...
   onyx proxy  <host> <port>                       transport for SSH ProxyCommand
   onyx doctor <target>                            diagnose connectivity
+  onyx commerce <command...>                      Onyx Commerce (runs onyx-commerce)
   onyx --help | --version
 
 SHELL
@@ -1468,10 +1469,45 @@ EXAMPLES
   onyx proxy host.example.com 22           # ProxyCommand in ssh_config
 ";
 
+/// Other Onyx products ship as their own binaries (`onyx-<product>`);
+/// `onyx <product> ...` hands the rest of the arguments to them, like git does.
+const PRODUCTS: &[&str] = &["commerce"];
+
+fn product_command(args: &[String]) -> Option<(String, Vec<String>)> {
+    let first = args.first()?;
+    PRODUCTS
+        .contains(&first.as_str())
+        .then(|| (format!("onyx-{first}"), args[1..].to_vec()))
+}
+
+fn run_product(bin: &str, args: &[String]) -> ! {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args);
+    #[cfg(unix)]
+    let err = {
+        use std::os::unix::process::CommandExt;
+        cmd.exec()
+    };
+    #[cfg(not(unix))]
+    let err = match cmd.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(e) => e,
+    };
+    if err.kind() == std::io::ErrorKind::NotFound {
+        eprintln!("onyx: `{bin}` is not installed (it ships with that product)");
+    } else {
+        eprintln!("onyx: could not run `{bin}`: {err}");
+    }
+    std::process::exit(127);
+}
+
 /// Real CLI entry point. Wraps `parse_args_from` and converts parse errors /
 /// help / version into the process-level side effects.
 fn parse_args() -> CliMode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some((bin, rest)) = product_command(&args) {
+        run_product(&bin, &rest);
+    }
     match parse_args_from(args) {
         Ok(ParseOutcome::Run(mode)) => mode,
         Ok(ParseOutcome::Help) => {
@@ -1499,6 +1535,17 @@ mod parse_args_tests {
 
     fn s(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn product_commands_go_to_their_binary() {
+        let (bin, rest) = product_command(&s(&["commerce", "dev", "birooon"])).unwrap();
+        assert_eq!(bin, "onyx-commerce");
+        assert_eq!(rest, s(&["dev", "birooon"]));
+        assert!(product_command(&s(&["commerce"])).is_some());
+        assert!(product_command(&s(&["myhost"])).is_none());
+        assert!(product_command(&s(&["exec", "commerce", "--", "ls"])).is_none());
+        assert!(product_command(&[]).is_none());
     }
 
     #[test]
